@@ -3,9 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_CONFIG, loadConfig } from './config.mjs';
 import { MemoryDb } from './db.mjs';
-import { createAgyCliProvider, isTransientWorkerError } from './llm.mjs';
+import { createAgyCliProvider, isDeterministicPhase2Error, isTransientWorkerError } from './llm.mjs';
 import { migrateLegacyStoreIfNeeded } from './migrate.mjs';
 import {
+  getAgyExePath,
   getAnnotationsDir,
   getBrainDir,
   getConversationDbPath,
@@ -37,6 +38,7 @@ import {
   SEED_V2_SUMMARY,
   bootstrapLegacyGitBaselineIfNeeded,
   captureWorkspaceSnapshot,
+  computePhase2InputFingerprint,
   computeWorkspaceDiff,
   ensureLayout,
   extractThreadIdsFromSummary,
@@ -53,10 +55,19 @@ const REPAIRABLE_VALIDATION_CODES = new Set([
   'missing_routes',
   'unclosed_fence',
   'invalid_header',
-  'disallowed_tag',
-  'disallowed_delimiter',
-  'secret_leak',
 ]);
+
+function getAgyExeStat(agyPathOverride = '') {
+  try {
+    const exePath = getAgyExePath(agyPathOverride);
+    if (!exePath || !fs.existsSync(exePath)) return '0';
+    const stat = fs.statSync(exePath);
+    if (!stat.isFile()) return '0';
+    return `${stat.size}:${stat.mtimeMs}`;
+  } catch {
+    return '0';
+  }
+}
 
 export function ensureInitialized({
   root = getMemoryRoot(),
@@ -409,6 +420,7 @@ export async function runConsolidation({
       let hadBefore = false;
       let beforeSummary = '';
       let wroteSummary = false;
+      let inputFingerprint = '';
 
       try {
         ensureLayout(root);
@@ -439,12 +451,37 @@ export async function runConsolidation({
         const validationOpts = { validRolloutMap, knownThreadIds, previousThreadIds };
 
         const artifactsCheck = validateWorkspaceArtifacts(root, cfg.summaryMaxBytes, validationOpts);
+        inputFingerprint = computePhase2InputFingerprint({
+          diff,
+          baselineMap,
+          snapshotS1,
+          beforeSummary,
+          cfg,
+          agyExeStat: getAgyExeStat(cfg.agyPath),
+        });
 
         if (!diff.hasChanges && artifactsCheck.ok) {
           // Empty no-change run MUST NOT reset last_success_at cooldown
           db.releaseGlobalPhase2JobNoChanges(ownershipToken, newWatermark, selectedOutputs);
           phase2Status = 'succeeded_no_workspace_changes';
+        } else if (
+          !forcePhase2 &&
+          p2Claim.blockedFingerprint &&
+          p2Claim.blockedFingerprint === inputFingerprint
+        ) {
+          db.releaseGlobalPhase2JobBlocked(
+            ownershipToken,
+            p2Claim.blockedFingerprint,
+            p2Claim.prevLastError
+          );
+          phase2Ran = false;
+          phase2Status = 'skipped_blocked_unchanged';
+          logFn('phase2 skipped: blocked fingerprint unchanged');
         } else {
+          if (p2Claim.blockedFingerprint && p2Claim.blockedFingerprint !== inputFingerprint) {
+            db.resetGlobalPhase2RetryState(ownershipToken);
+            logFn('phase2 auto-unblocked: input fingerprint changed');
+          }
           phase2Ran = true;
           heartbeatTimer = setInterval(() => {
             try {
@@ -513,6 +550,8 @@ export async function runConsolidation({
                 badLines: check.badLines || [],
                 activeManifest,
                 summaryMaxBytes: cfg.summaryMaxBytes,
+                actualBytes: check.bytes || Buffer.byteLength(check.normalized || candidateSummary, 'utf8'),
+                mustCompact: Boolean(check.exceedsByteLimit),
                 attempt,
               });
             }
@@ -526,7 +565,9 @@ export async function runConsolidation({
           }
 
           if (!check.ok) {
-            throw new Error(`Invalid memory_summary.md after Phase 2: ${check.reason}`);
+            const valErr = new Error(`Invalid memory_summary.md after Phase 2: ${check.reason}`);
+            valErr.validationCode = check.code;
+            throw valErr;
           }
 
           // Confirm lease ownership BEFORE mutating memory_summary.md on disk
@@ -540,7 +581,9 @@ export async function runConsolidation({
 
           const finalArtifactCheck = validateWorkspaceArtifacts(root, cfg.summaryMaxBytes, validationOpts);
           if (!finalArtifactCheck.ok) {
-            throw new Error(`Workspace validation failed: ${finalArtifactCheck.reason}`);
+            const valErr = new Error(`Workspace validation failed: ${finalArtifactCheck.reason}`);
+            valErr.validationCode = finalArtifactCheck.code;
+            throw valErr;
           }
 
           const committed = db.markGlobalPhase2JobSucceeded(
@@ -557,7 +600,14 @@ export async function runConsolidation({
         }
       } catch (err) {
         phase2Error = err?.message || String(err);
-        logFn(`phase2 failed: ${phase2Error}`);
+        const isTransient =
+          !err?.validationCode &&
+          (isTransientWorkerError(phase2Error) ||
+            /Lost global phase-2 lease|SQLITE_BUSY|database is locked/i.test(phase2Error));
+        const isDeterministic = !isTransient && !err?.validationCode && isDeterministicPhase2Error(phase2Error);
+        logFn(
+          `phase2 failed${isTransient ? ' [transient]' : isDeterministic ? ' [deterministic]' : ''}: ${phase2Error}`
+        );
         if (wroteSummary) {
           if (hadBefore) {
             atomicWriteFileSync(sumPath, beforeSummary);
@@ -567,7 +617,17 @@ export async function runConsolidation({
             } catch {}
           }
         }
-        db.markGlobalPhase2JobFailed(ownershipToken, phase2Error, cfg.phase2JobRetryDelaySeconds);
+        db.markGlobalPhase2JobFailed(
+          ownershipToken,
+          phase2Error,
+          cfg.phase2JobRetryDelaySeconds,
+          Math.floor(Date.now() / 1000),
+          {
+            isTransient,
+            isDeterministic,
+            blockedFingerprint: inputFingerprint || null,
+          }
+        );
         phase2Status = 'failed';
       } finally {
         if (heartbeatTimer) clearInterval(heartbeatTimer);

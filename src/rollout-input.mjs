@@ -71,8 +71,17 @@ export function truncateTextByTokens(text, maxTokens) {
 const SECRET_FIELD_RE =
   /((?<![a-z0-9_])(?:[a-z0-9_.-]{1,64}[_-])?(?:pass(?:word|wd|phrase)|pwd|secret|(?:api|private|secret|access|client)[_ -]?(?:key|secret|token)|(?:refresh|access|auth|id|session)[_ -]?token|token|authorization|cookie|session[_-]?id|签名密钥|密码|口令|密钥|秘钥|令牌|验证码)(?![a-z0-9_])["']?[ \t]*(?:[:=：]|是|为|is\b)[ \t]*|--(?:password|passwd|token|api-key|secret)[ \t]+)(?!\[REDACTED)(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;，；。&"'<>]+)/gi;
 
-const SECRET_PREFIX_RE =
-  /(?<![a-zA-Z0-9_])(?:sk[-_](?:live_|test_)?|rk_(?:live|test)_|gh[pousr]_|github_pat_|xox[baprs]-|glpat-|npm_|pypi-|hf_|AIza|ya29\.)[a-zA-Z0-9_=-]{12,}|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}/g;
+const VENDOR_TOKEN_PATTERN =
+  '(?<![a-zA-Z0-9_])(?:' +
+  '(?:sk[-_](?:live_|test_)?|rk_(?:live|test)_|gh[pousr]_|github_pat_|xox[baprs]-|glpat-|AIza|ya29\\.)[a-zA-Z0-9_=-]{12,}' +
+  '|npm_[A-Za-z0-9]{20,}' +
+  '|hf_[A-Za-z0-9]{20,}' +
+  '|pypi-[A-Za-z0-9_-]{30,}' +
+  ')|(?:AKIA|ASIA)[A-Z0-9]{16}';
+
+const JWT_PATTERN = 'eyJ[A-Za-z0-9_-]{6,}\\.[A-Za-z0-9_-]{6,}\\.[A-Za-z0-9_-]{6,}';
+
+const SECRET_PREFIX_RE = new RegExp(`${VENDOR_TOKEN_PATTERN}|${JWT_PATTERN}`, 'g');
 
 const HIGH_CONFIDENCE_SECRET_PATTERNS = [
   {
@@ -81,15 +90,15 @@ const HIGH_CONFIDENCE_SECRET_PATTERNS = [
   },
   {
     name: 'vendor_token',
-    re: /(?<![a-zA-Z0-9_])(?:sk[-_](?:live_|test_)?|rk_(?:live|test)_|gh[pousr]_|github_pat_|xox[baprs]-|glpat-|npm_|pypi-|hf_|AIza|ya29\.)[a-zA-Z0-9_=-]{12,}|(?:AKIA|ASIA)[A-Z0-9]{16}/,
+    re: new RegExp(VENDOR_TOKEN_PATTERN),
   },
   {
     name: 'jwt',
-    re: /eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}/,
+    re: new RegExp(JWT_PATTERN),
   },
   {
     name: 'url_credentials',
-    re: /[a-z][a-z0-9+.-]{0,30}:\/\/(?!\[REDACTED)[^/?#@\s]+:[^/?#@\s]+@/i,
+    re: /[a-z][a-z0-9+.-]{0,30}:\/\/(?!\[REDACTED|<)[^/?#@\s<>]+:(?!\[REDACTED|<)[^/?#@\s<>]+@/i,
   },
   {
     name: 'bearer_secret',

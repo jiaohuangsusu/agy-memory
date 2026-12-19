@@ -128,6 +128,16 @@ export class MemoryDb {
     if (!cols.has('worker_pid')) {
       this.db.exec('ALTER TABLE jobs ADD COLUMN worker_pid INTEGER');
     }
+    if (!cols.has('blocked_fingerprint')) {
+      this.db.exec('ALTER TABLE jobs ADD COLUMN blocked_fingerprint TEXT');
+      this.db
+        .prepare(
+          `UPDATE jobs
+           SET retry_remaining = ?
+           WHERE kind = ? AND status = 'done' AND retry_remaining < ?`
+        )
+        .run(DEFAULT_RETRY_REMAINING, JOB_KIND_MEMORY_CONSOLIDATE_GLOBAL, DEFAULT_RETRY_REMAINING);
+    }
   }
 
   close() {
@@ -172,6 +182,7 @@ export class MemoryDb {
           status = CASE WHEN jobs.status = 'running' THEN 'running' ELSE 'pending' END,
           retry_at = CASE WHEN jobs.status = 'running' THEN jobs.retry_at ELSE NULL END,
           retry_remaining = max(jobs.retry_remaining, excluded.retry_remaining),
+          blocked_fingerprint = CASE WHEN jobs.status = 'running' THEN jobs.blocked_fingerprint ELSE NULL END,
           input_watermark = CASE
             WHEN excluded.input_watermark > COALESCE(jobs.input_watermark, 0) THEN excluded.input_watermark
             ELSE COALESCE(jobs.input_watermark, 0) + 1
@@ -627,7 +638,8 @@ export class MemoryDb {
     return this.tx(() => {
       const existing = this.db
         .prepare(
-          `SELECT status, lease_until, retry_at, input_watermark, last_success_watermark,
+          `SELECT status, lease_until, retry_at, retry_remaining, blocked_fingerprint,
+                  input_watermark, last_success_watermark,
                   finished_at, last_success_at, last_error, worker_pid
            FROM jobs WHERE kind = ? AND job_key = ?`
         )
@@ -652,7 +664,14 @@ export class MemoryDb {
             DEFAULT_RETRY_REMAINING
           );
         return res.changes > 0
-          ? { outcome: 'claimed', ownershipToken, inputWatermark: 0 }
+          ? {
+              outcome: 'claimed',
+              ownershipToken,
+              inputWatermark: 0,
+              blockedFingerprint: null,
+              retryRemaining: DEFAULT_RETRY_REMAINING,
+              prevLastError: null,
+            }
           : { outcome: 'skipped_running' };
       }
 
@@ -675,11 +694,14 @@ export class MemoryDb {
         return { outcome: 'skipped_cooldown' };
       }
 
+      const resetFlag = ignoreCooldown ? 1 : 0;
       const res = this.db
         .prepare(
           `UPDATE jobs
            SET status = 'running', worker_id = ?, worker_pid = ?, ownership_token = ?, started_at = ?,
-               lease_until = ?, retry_at = NULL, last_error = NULL
+               lease_until = ?, retry_at = NULL, last_error = NULL,
+               blocked_fingerprint = CASE WHEN ? = 1 THEN NULL ELSE blocked_fingerprint END,
+               retry_remaining = CASE WHEN ? = 1 THEN max(retry_remaining, ?) ELSE retry_remaining END
            WHERE kind = ? AND job_key = ?`
         )
         .run(
@@ -688,11 +710,24 @@ export class MemoryDb {
           ownershipToken,
           now,
           leaseUntil,
+          resetFlag,
+          resetFlag,
+          DEFAULT_RETRY_REMAINING,
           JOB_KIND_MEMORY_CONSOLIDATE_GLOBAL,
           MEMORY_CONSOLIDATION_JOB_KEY
         );
+      const prevRetryRemaining = Number(existing.retry_remaining ?? DEFAULT_RETRY_REMAINING);
       return res.changes > 0
-        ? { outcome: 'claimed', ownershipToken, inputWatermark }
+        ? {
+            outcome: 'claimed',
+            ownershipToken,
+            inputWatermark,
+            blockedFingerprint: ignoreCooldown ? null : existing.blocked_fingerprint || null,
+            retryRemaining: ignoreCooldown
+              ? Math.max(prevRetryRemaining, DEFAULT_RETRY_REMAINING)
+              : prevRetryRemaining,
+            prevLastError: existing.last_error || null,
+          }
         : { outcome: 'skipped_running' };
     });
   }
@@ -710,6 +745,44 @@ export class MemoryDb {
     });
   }
 
+  releaseGlobalPhase2JobBlocked(ownershipToken, blockedFingerprint, lastError = null) {
+    return this.tx(() => {
+      const res = this.db
+        .prepare(
+          `UPDATE jobs
+           SET status = 'error', worker_pid = NULL, ownership_token = NULL, lease_until = NULL,
+               retry_at = NULL, retry_remaining = 0, last_error = ?, blocked_fingerprint = ?
+           WHERE kind = ? AND job_key = ? AND status = 'running' AND ownership_token = ?`
+        )
+        .run(
+          lastError === null || lastError === undefined ? null : String(lastError),
+          blockedFingerprint ? String(blockedFingerprint) : null,
+          JOB_KIND_MEMORY_CONSOLIDATE_GLOBAL,
+          MEMORY_CONSOLIDATION_JOB_KEY,
+          ownershipToken
+        );
+      return res.changes > 0;
+    });
+  }
+
+  resetGlobalPhase2RetryState(ownershipToken) {
+    return this.tx(() => {
+      const res = this.db
+        .prepare(
+          `UPDATE jobs
+           SET blocked_fingerprint = NULL, retry_remaining = ?, last_error = NULL
+           WHERE kind = ? AND job_key = ? AND status = 'running' AND ownership_token = ?`
+        )
+        .run(
+          DEFAULT_RETRY_REMAINING,
+          JOB_KIND_MEMORY_CONSOLIDATE_GLOBAL,
+          MEMORY_CONSOLIDATION_JOB_KEY,
+          ownershipToken
+        );
+      return res.changes > 0;
+    });
+  }
+
   releaseGlobalPhase2JobNoChanges(ownershipToken, completedWatermark, selectedOutputs = null) {
     return this.tx(() => {
       const res = this.db
@@ -717,11 +790,13 @@ export class MemoryDb {
           `UPDATE jobs
            SET status = CASE WHEN COALESCE(input_watermark, 0) > ? THEN 'pending' ELSE 'done' END,
                worker_pid = NULL, ownership_token = NULL, lease_until = NULL, last_error = NULL,
+               blocked_fingerprint = NULL, retry_remaining = ?,
                last_success_watermark = max(COALESCE(last_success_watermark, 0), ?)
            WHERE kind = ? AND job_key = ? AND status = 'running' AND ownership_token = ?`
         )
         .run(
           completedWatermark,
+          DEFAULT_RETRY_REMAINING,
           completedWatermark,
           JOB_KIND_MEMORY_CONSOLIDATE_GLOBAL,
           MEMORY_CONSOLIDATION_JOB_KEY,
@@ -762,6 +837,7 @@ export class MemoryDb {
            SET status = CASE WHEN COALESCE(input_watermark, 0) > ? THEN 'pending' ELSE 'done' END,
                finished_at = ?, last_success_at = ?, worker_pid = NULL, ownership_token = NULL,
                lease_until = NULL, last_error = NULL,
+               blocked_fingerprint = NULL, retry_remaining = ?,
                last_success_watermark = max(COALESCE(last_success_watermark, 0), ?)
            WHERE kind = ? AND job_key = ? AND status = 'running' AND ownership_token = ?`
         )
@@ -769,6 +845,7 @@ export class MemoryDb {
           completedWatermark,
           now,
           now,
+          DEFAULT_RETRY_REMAINING,
           completedWatermark,
           JOB_KIND_MEMORY_CONSOLIDATE_GLOBAL,
           MEMORY_CONSOLIDATION_JOB_KEY,
@@ -800,20 +877,62 @@ export class MemoryDb {
     });
   }
 
-  markGlobalPhase2JobFailed(ownershipToken, failureReason, retryDelaySeconds, now = nowSec()) {
-    const retryAt = now + Math.max(0, retryDelaySeconds);
+  markGlobalPhase2JobFailed(
+    ownershipToken,
+    failureReason,
+    retryDelaySeconds,
+    now = nowSec(),
+    { isTransient = false, isDeterministic = false, blockedFingerprint = null } = {}
+  ) {
+    const retryAtCandidate = now + Math.max(0, retryDelaySeconds);
+    const fp = blockedFingerprint ? String(blockedFingerprint) : null;
     return this.tx(() => {
+      const cur = this.db
+        .prepare(
+          `SELECT retry_remaining
+           FROM jobs
+           WHERE kind = ? AND job_key = ? AND status = 'running' AND ownership_token = ?`
+        )
+        .get(JOB_KIND_MEMORY_CONSOLIDATE_GLOBAL, MEMORY_CONSOLIDATION_JOB_KEY, ownershipToken);
+      if (!cur) return false;
+
+      const curRem = Number(cur.retry_remaining ?? DEFAULT_RETRY_REMAINING);
+      let nextRem;
+      let nextRetryAt;
+      let nextBlockedFp;
+
+      if (isTransient) {
+        nextRem = Math.max(curRem, 1);
+        nextRetryAt = retryAtCandidate;
+        nextBlockedFp = null;
+      } else if (isDeterministic && fp) {
+        nextRem = 0;
+        nextRetryAt = null;
+        nextBlockedFp = fp;
+      } else {
+        nextRem = Math.max(curRem - 1, 0);
+        if (nextRem === 0 && fp) {
+          nextRetryAt = null;
+          nextBlockedFp = fp;
+        } else {
+          nextRetryAt = retryAtCandidate;
+          nextBlockedFp = null;
+        }
+      }
+
       const res = this.db
         .prepare(
           `UPDATE jobs
            SET status = 'error', finished_at = ?, worker_pid = NULL, ownership_token = NULL,
-               lease_until = NULL, retry_at = ?,
-               retry_remaining = max(retry_remaining - 1, 0), last_error = ?
+               lease_until = NULL, retry_at = ?, retry_remaining = ?,
+               blocked_fingerprint = ?, last_error = ?
            WHERE kind = ? AND job_key = ? AND status = 'running' AND ownership_token = ?`
         )
         .run(
           now,
-          retryAt,
+          nextRetryAt,
+          nextRem,
+          nextBlockedFp,
           String(failureReason || ''),
           JOB_KIND_MEMORY_CONSOLIDATE_GLOBAL,
           MEMORY_CONSOLIDATION_JOB_KEY,
@@ -941,7 +1060,8 @@ export class MemoryDb {
     }
     const p2 = this.db
       .prepare(
-        `SELECT status, finished_at, last_success_at, last_error, retry_at, input_watermark, last_success_watermark
+        `SELECT status, finished_at, last_success_at, last_error, retry_at,
+                retry_remaining, blocked_fingerprint, input_watermark, last_success_watermark
          FROM jobs WHERE kind = ? AND job_key = ?`
       )
       .get(JOB_KIND_MEMORY_CONSOLIDATE_GLOBAL, MEMORY_CONSOLIDATION_JOB_KEY);
@@ -960,6 +1080,8 @@ export class MemoryDb {
             lastSuccessAt: p2.last_success_at ? new Date(Number(p2.last_success_at) * 1000).toISOString() : null,
             lastError: p2.last_error || null,
             cooldownRemainingSec,
+            blocked: Boolean(p2.blocked_fingerprint),
+            retryRemaining: Number(p2.retry_remaining ?? DEFAULT_RETRY_REMAINING),
             inputWatermark: Number(p2.input_watermark || 0),
             lastSuccessWatermark: Number(p2.last_success_watermark || 0),
             hasPendingWatermark: Number(p2.input_watermark || 0) > Number(p2.last_success_watermark || 0),
@@ -970,6 +1092,8 @@ export class MemoryDb {
             lastSuccessAt: null,
             lastError: null,
             cooldownRemainingSec: 0,
+            blocked: false,
+            retryRemaining: DEFAULT_RETRY_REMAINING,
             inputWatermark: 0,
             lastSuccessWatermark: 0,
             hasPendingWatermark: false,

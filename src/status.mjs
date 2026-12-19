@@ -1,10 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadConfig } from './config.mjs';
-import { MemoryDb } from './db.mjs';
+import { DEFAULT_RETRY_REMAINING, MemoryDb } from './db.mjs';
 import { getAdHocNotesDir, getMemoryRoot, getRolloutSummariesDir } from './paths.mjs';
 
-export const PLUGIN_VERSION = '0.5.0';
+export const PLUGIN_VERSION = '0.5.1';
 
 function listMarkdownFiles(dirPath) {
   if (!fs.existsSync(dirPath)) return [];
@@ -59,7 +59,18 @@ export function buildMemoryStatus(root = getMemoryRoot()) {
     withUsage: 0,
     maxConsolidated: 0,
     stage1Jobs: { done: 0, running: 0, error: 0, pending: 0 },
-    phase2: { status: 'never_run', finishedAt: null, lastError: null, cooldownRemainingSec: 0 },
+    phase2: {
+      status: 'never_run',
+      finishedAt: null,
+      lastSuccessAt: null,
+      lastError: null,
+      cooldownRemainingSec: 0,
+      blocked: false,
+      retryRemaining: DEFAULT_RETRY_REMAINING,
+      inputWatermark: 0,
+      lastSuccessWatermark: 0,
+      hasPendingWatermark: false,
+    },
   };
   const db = new MemoryDb(root);
   try {

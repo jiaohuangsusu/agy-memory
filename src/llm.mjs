@@ -76,6 +76,19 @@ export function isTransientWorkerError(message) {
   return TRANSIENT_ERROR_RE.test(String(message || ''));
 }
 
+const DETERMINISTIC_PHASE2_ERROR_RE =
+  /agy CLI binary not found|Unexpected worker agent|Worker sandbox leaked|payload size exceeds|context length|request too large/i;
+
+export function isDeterministicPhase2Error(message) {
+  const text = String(message || '');
+  if (!text) return false;
+  if (DETERMINISTIC_PHASE2_ERROR_RE.test(text)) return true;
+  if (/\bINVALID_ARGUMENT\b/i.test(text) && !/User location is not supported/i.test(text)) {
+    return true;
+  }
+  return false;
+}
+
 export function buildIsolatedWorkerEnv(homeDir) {
   const env = {
     AGY_MEMORY_WORKER: '1',

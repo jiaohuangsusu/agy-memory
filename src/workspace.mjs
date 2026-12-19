@@ -360,6 +360,31 @@ export function formatWorkspaceDiffMarkdown(diff) {
   return lines.join('\n');
 }
 
+export function computePhase2InputFingerprint({
+  diff,
+  baselineMap,
+  snapshotS1,
+  beforeSummary = '',
+  cfg = {},
+  agyExeStat = '0',
+} = {}) {
+  const payload = {
+    changes: (diff?.changes || []).map((c) => [
+      c.status,
+      c.path,
+      baselineMap?.get(c.path)?.sha256 || '',
+      snapshotS1?.get(c.path)?.sha256 || '',
+    ]),
+    summarySha: sha256Text(beforeSummary),
+    model: cfg?.phase2Model || cfg?.model || '',
+    effort: cfg?.phase2ReasoningEffort || '',
+    summaryMaxBytes: Number(cfg?.summaryMaxBytes || 10000),
+    agyPath: cfg?.agyPath || '',
+    agyExeStat: String(agyExeStat || '0'),
+  };
+  return sha256Text(JSON.stringify(payload));
+}
+
 const CANONICAL_HEADINGS = [
   { re: /^##\s+user\s+profile\s*$/i, canonical: '## User Profile' },
   { re: /^##\s+user\s+preferences\s*$/i, canonical: '## User preferences' },
@@ -369,9 +394,77 @@ const CANONICAL_HEADINGS = [
 const REQUIRED_HEADINGS = CANONICAL_HEADINGS.map((h) => h.canonical);
 const DISALLOWED_DELIMITER_RE = /MEMORY_SUMMARY\s+(?:BEGINS|ENDS)/i;
 const DISALLOWED_INJECTION_RE = /<\s*\/?(?:system|developer|tool_call|instructions?)\b|(?:^|\s)BEGIN (?:SYSTEM|INSTRUCTIONS)\b/i;
+const FENCE_OPEN_RE = /^[ \t]*(`{3,}|~{3,})(.*)$/;
+const FENCE_CLOSE_RE = /^[ \t]*(`{3,}|~{3,})[ \t]*$/;
 
 function stripInlineCode(line) {
-  return line.replace(/`[^`]*`/g, '');
+  const s = String(line || '');
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    if (s[i] !== '`') {
+      out += s[i++];
+      continue;
+    }
+    let runEnd = i;
+    while (runEnd < s.length && s[runEnd] === '`') runEnd++;
+    const tickLen = runEnd - i;
+
+    let search = runEnd;
+    let closeStart = -1;
+    while (search < s.length) {
+      const idx = s.indexOf('`', search);
+      if (idx === -1) break;
+      let end = idx;
+      while (end < s.length && s[end] === '`') end++;
+      if (end - idx === tickLen) {
+        closeStart = idx;
+        break;
+      }
+      search = end;
+    }
+
+    if (closeStart !== -1) {
+      out += ' ';
+      i = closeStart + tickLen;
+    } else {
+      out += s.slice(i, runEnd);
+      i = runEnd;
+    }
+  }
+  return out;
+}
+
+function scanMarkdownFences(lines) {
+  const states = new Array(lines.length);
+  let openFence = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!openFence) {
+      const openMatch = line.match(FENCE_OPEN_RE);
+      if (openMatch) {
+        const marker = openMatch[1];
+        const info = openMatch[2] || '';
+        const fenceChar = marker[0];
+        // CommonMark: backtick fence info strings cannot contain backticks
+        if (fenceChar !== '`' || !info.includes('`')) {
+          openFence = { char: fenceChar, len: marker.length };
+          states[i] = { kind: 'open', info };
+          continue;
+        }
+      }
+      states[i] = { kind: 'outside', info: '' };
+    } else {
+      const closeMatch = line.match(FENCE_CLOSE_RE);
+      if (closeMatch && closeMatch[1][0] === openFence.char && closeMatch[1].length >= openFence.len) {
+        openFence = null;
+        states[i] = { kind: 'close', info: '' };
+        continue;
+      }
+      states[i] = { kind: 'inside', info: '' };
+    }
+  }
+  return { states, hasUnclosedFence: openFence !== null };
 }
 
 export function extractThreadIdsFromSummary(text) {
@@ -391,17 +484,24 @@ export function validateV2Summary(
   if (!text || typeof text !== 'string') {
     return { ok: false, code: 'empty', reason: 'memory_summary.md is empty' };
   }
+  const rawBytes = Buffer.byteLength(text, 'utf8');
+  const hardMaxBytes = Math.max(Number(maxBytes || 10000) * 4, 64 * 1024);
+  if (rawBytes > hardMaxBytes) {
+    return {
+      ok: false,
+      code: 'draft_too_large',
+      reason: `draft exceeds hard size limit (${rawBytes} > ${hardMaxBytes} bytes)`,
+      bytes: rawBytes,
+    };
+  }
+
   let normalized = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trimEnd() + '\n';
 
   // Normalize Chinese semicolon before thread_id on rollout route lines and canonicalize core ## headings
   const rawLines = normalized.split('\n');
-  let inFence = false;
-  const processedLines = rawLines.map((line) => {
-    if (/^\s*```/.test(line)) {
-      inFence = !inFence;
-      return line;
-    }
-    if (inFence) return line;
+  const { states: fenceStates, hasUnclosedFence } = scanMarkdownFences(rawLines);
+  const processedLines = rawLines.map((line, i) => {
+    if (fenceStates[i].kind !== 'outside') return line;
     for (const h of CANONICAL_HEADINGS) {
       if (h.re.test(line.trim())) return h.canonical;
     }
@@ -412,72 +512,24 @@ export function validateV2Summary(
   });
   normalized = processedLines.join('\n');
 
-  if (processedLines[0] !== 'v1') {
-    return {
-      ok: false,
-      code: 'invalid_header',
-      reason: `first line must be exact "v1", got "${String(processedLines[0] || '').slice(0, 32)}"`,
-    };
-  }
-
-  const fenceMatches = normalized.match(/```/g) || [];
-  if (fenceMatches.length % 2 !== 0) {
-    return { ok: false, code: 'unclosed_fence', reason: 'unclosed markdown code fence detected' };
-  }
-
-  // Enforce exact 4 core ## headings in exact order (outside code fences)
-  const foundHeadings = [];
-  inFence = false;
-  let memorySectionStart = -1;
-  for (let i = 0; i < processedLines.length; i++) {
-    const line = processedLines[i];
-    if (/^\s*```/.test(line)) {
-      inFence = !inFence;
-      continue;
-    }
-    if (inFence) continue;
-    const trimmed = line.trim();
-    if (/^##\s+/.test(trimmed)) {
-      foundHeadings.push(trimmed);
-      if (trimmed === "## What's in Memory") memorySectionStart = i;
-    }
-  }
-  if (
-    foundHeadings.length !== REQUIRED_HEADINGS.length ||
-    REQUIRED_HEADINGS.some((h, idx) => foundHeadings[idx] !== h)
-  ) {
-    return {
-      ok: false,
-      code: 'invalid_headings',
-      reason: `expected exact ordered headings [${REQUIRED_HEADINGS.join(', ')}], got [${foundHeadings.join(', ')}]`,
-    };
-  }
-
   const bytes = Buffer.byteLength(normalized, 'utf8');
-  if (bytes >= maxBytes) {
-    return {
-      ok: false,
-      code: 'exceeds_byte_limit',
-      reason: `exceeds byte limit (${bytes} >= ${maxBytes})`,
-      bytes,
-      normalized,
-    };
-  }
+  const exceedsByteLimit = bytes >= maxBytes;
+  const sizeSuffix = exceedsByteLimit ? `; also exceeds byte limit (${bytes} >= ${maxBytes})` : '';
 
-  // Security gate: delimiter breakout, non-code injection tags, high-confidence secrets
+  // Security gate first (all non-repairable / fail-closed): delimiter breakout, injection tags, high-confidence secrets
   if (DISALLOWED_DELIMITER_RE.test(normalized)) {
     return { ok: false, code: 'disallowed_delimiter', reason: 'contains disallowed MEMORY_SUMMARY delimiter marker' };
   }
-  inFence = false;
   for (let i = 0; i < processedLines.length; i++) {
-    const line = processedLines[i];
-    if (/^\s*```/.test(line)) {
-      inFence = !inFence;
-      continue;
+    const st = fenceStates[i];
+    let target;
+    if (!hasUnclosedFence) {
+      if (st.kind === 'inside' || st.kind === 'close') continue;
+      target = st.kind === 'open' ? st.info : stripInlineCode(processedLines[i]);
+    } else {
+      target = stripInlineCode(processedLines[i]);
     }
-    if (inFence) continue;
-    const plain = stripInlineCode(line);
-    if (DISALLOWED_INJECTION_RE.test(plain)) {
+    if (DISALLOWED_INJECTION_RE.test(target)) {
       return {
         ok: false,
         code: 'disallowed_tag',
@@ -494,7 +546,55 @@ export function validateV2Summary(
     };
   }
 
-  // Scoped anti-hallucination route verification inside ## What's in Memory
+  // Structural checks (repairable, carrying byte-limit context for single-pass combined repair)
+  if (processedLines[0] !== 'v1') {
+    return {
+      ok: false,
+      code: 'invalid_header',
+      reason: `first line must be exact "v1", got "${String(processedLines[0] || '').slice(0, 32)}"${sizeSuffix}`,
+      bytes,
+      exceedsByteLimit,
+      normalized,
+    };
+  }
+
+  if (hasUnclosedFence) {
+    return {
+      ok: false,
+      code: 'unclosed_fence',
+      reason: `unclosed markdown code fence detected${sizeSuffix}`,
+      bytes,
+      exceedsByteLimit,
+      normalized,
+    };
+  }
+
+  // Enforce exact 4 core ## headings in exact order (outside code fences)
+  const foundHeadings = [];
+  let memorySectionStart = -1;
+  for (let i = 0; i < processedLines.length; i++) {
+    if (fenceStates[i].kind !== 'outside') continue;
+    const trimmed = processedLines[i].trim();
+    if (/^##\s+/.test(trimmed)) {
+      foundHeadings.push(trimmed);
+      if (trimmed === "## What's in Memory") memorySectionStart = i;
+    }
+  }
+  if (
+    foundHeadings.length !== REQUIRED_HEADINGS.length ||
+    REQUIRED_HEADINGS.some((h, idx) => foundHeadings[idx] !== h)
+  ) {
+    return {
+      ok: false,
+      code: 'invalid_headings',
+      reason: `expected exact ordered headings [${REQUIRED_HEADINGS.join(', ')}], got [${foundHeadings.join(', ')}]${sizeSuffix}`,
+      bytes,
+      exceedsByteLimit,
+      normalized,
+    };
+  }
+
+  // Scoped anti-hallucination route verification inside ## What's in Memory (before pure byte-limit check)
   if (validRolloutMap && validRolloutMap.size > 0 && memorySectionStart >= 0) {
     const allowedThreadIds = new Set(validRolloutMap.values());
     if (knownThreadIds) for (const id of knownThreadIds) allowedThreadIds.add(id);
@@ -502,14 +602,9 @@ export function validateV2Summary(
 
     let validPointerCount = 0;
     const badLines = [];
-    inFence = false;
     for (let i = memorySectionStart + 1; i < processedLines.length; i++) {
+      if (fenceStates[i].kind !== 'outside') continue;
       const line = processedLines[i];
-      if (/^\s*```/.test(line)) {
-        inFence = !inFence;
-        continue;
-      }
-      if (inFence) continue;
 
       const routeLine = line.match(/^\s*[-*]\s+`?(rollout_summaries\/[A-Za-z0-9._-]+\.md)`?/);
       const plainRefs = [...stripInlineCode(line).matchAll(/\b(rollout_summaries\/[A-Za-z0-9._-]+\.md)\b/g)].map(
@@ -545,8 +640,10 @@ export function validateV2Summary(
       return {
         ok: false,
         code: 'invalid_route',
-        reason: `invalid rollout/thread_id pointer(s): ${badLines.slice(0, 5).join('; ')}`,
+        reason: `invalid rollout/thread_id pointer(s): ${badLines.slice(0, 5).join('; ')}${sizeSuffix}`,
         badLines,
+        bytes,
+        exceedsByteLimit,
         normalized,
       };
     }
@@ -554,10 +651,23 @@ export function validateV2Summary(
       return {
         ok: false,
         code: 'missing_routes',
-        reason: "active rollouts exist but ## What's in Memory contains no valid rollout or thread_id route",
+        reason: `active rollouts exist but ## What's in Memory contains no valid rollout or thread_id route${sizeSuffix}`,
+        badLines: [],
+        bytes,
+        exceedsByteLimit,
         normalized,
       };
     }
+  }
+
+  if (exceedsByteLimit) {
+    return {
+      ok: false,
+      code: 'exceeds_byte_limit',
+      reason: `exceeds byte limit (${bytes} >= ${maxBytes})`,
+      bytes,
+      normalized,
+    };
   }
 
   return { ok: true, bytes, normalized };

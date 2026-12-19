@@ -1,4 +1,4 @@
-# AGY Memory · 0.5.0
+# AGY Memory · 0.5.1
 
 面向 Google Antigravity 的本机 Codex v2 长期记忆插件（纯 Node.js 22.13+ 零外部依赖，Apache-2.0）。完整保留 6 层对话与工具输出解析、临时 `HOME` 零工具沙箱 `agy.exe` 两阶段语义沉淀、SQLite Top-256 引用保活、事务级 `workspace_baseline` 增量对比以及 `SessionStart` 单点稳定注入，同时提供会话级隐私前缀、`/memories` 交互入口与本机 CLI 管理工具。
 
@@ -11,7 +11,7 @@
 ### 安装步骤
 1. 获取插件文件（任选其一）：
    - 克隆本仓库：`git clone https://github.com/jiaohuangsusu/agy-memory.git`
-   - 或从 [GitHub Releases](https://github.com/jiaohuangsusu/agy-memory/releases) 下载发布压缩包 `agy-memory-0.5.0.zip` 并**完整解压到一个新文件夹**。
+   - 或从 [GitHub Releases](https://github.com/jiaohuangsusu/agy-memory/releases) 下载发布压缩包 `agy-memory-0.5.1.zip` 并**完整解压到一个新文件夹**。
 2. **Windows**：直接双击插件目录里的 `Install.cmd`（已装旧版会提示备份并升级）。
    **macOS / Linux / 命令行**：在插件目录执行 `node install.mjs`（升级加 `--upgrade`，卸载加 `--uninstall`，卸载不会删除 `~/.gemini/memories/` 里的个人记忆数据）。
    也可直接使用官方 CLI 安装：`agy plugin install <插件目录路径>`。
