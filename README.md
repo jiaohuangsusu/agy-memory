@@ -1,4 +1,4 @@
-# AGY Memory · 0.5.1
+# AGY Memory · 0.5.2
 
 面向 Google Antigravity 的本机 Codex v2 长期记忆插件（纯 Node.js 22.13+ 零外部依赖，Apache-2.0）。完整保留 6 层对话与工具输出解析、临时 `HOME` 零工具沙箱 `agy.exe` 两阶段语义沉淀、SQLite Top-256 引用保活、事务级 `workspace_baseline` 增量对比以及 `SessionStart` 单点稳定注入，同时提供会话级隐私前缀、`/memories` 交互入口与本机 CLI 管理工具。
 
@@ -11,7 +11,7 @@
 ### 安装步骤
 1. 获取插件文件（任选其一）：
    - 克隆本仓库：`git clone https://github.com/jiaohuangsusu/agy-memory.git`
-   - 或从 [GitHub Releases](https://github.com/jiaohuangsusu/agy-memory/releases) 下载发布压缩包 `agy-memory-0.5.1.zip` 并**完整解压到一个新文件夹**。
+   - 或从 [GitHub Releases](https://github.com/jiaohuangsusu/agy-memory/releases) 下载发布压缩包 `agy-memory-0.5.2.zip` 并**完整解压到一个新文件夹**。
 2. **Windows**：直接双击插件目录里的 `Install.cmd`（已装旧版会提示备份并升级）。
    **macOS / Linux / 命令行**：在插件目录执行 `node install.mjs`（升级加 `--upgrade`，卸载加 `--uninstall`，卸载不会删除 `~/.gemini/memories/` 里的个人记忆数据）。
    也可直接使用官方 CLI 安装：`agy plugin install <插件目录路径>`。
@@ -138,7 +138,7 @@ node $m reset --confirm
 
 - **单点注入与零热路径开销**：仅注册 `SessionStart` 一个生命周期钩子，常态跳过重复初始化与子代理并发踩踏；6 小时冷却期间新写入的 `ad_hoc/notes` 会在注入尾部轻量露出，待下轮合并后自动收敛，保护 Prompt Cache 前缀稳定。
 - **内置 `read_file` 快路径**：精读 `rollout_summaries/*.md` 走内置 `read_file`（~7ms 零云审），后台 `usage-scan.mjs` 离线扫描阅读记录以驱动 Top-256 引用保活与自动回升。
-- **零工具临时 `HOME` 沙箱与白名单环境**：Phase 1、Phase 2 与压缩重试统一在独立临时目录中以零工具 `memory-worker` + `stream-json` stdin 运行，白名单透传系统基础与代理/TLS 变量，彻底隔离全局人设、插件、MCP 与宿主机 API Key，且零会话残留。
+- **零工具临时 `HOME` 沙箱与非交互登录预检**：Phase 1、Phase 2 与压缩重试统一在独立临时目录中以零工具 `memory-worker` + `stream-json` stdin 运行，白名单透传系统基础与代理/TLS 变量（并按需同步 0 字节 `antigravity-unified-session` 标记以兼容新版统一会话），彻底隔离全局人设、插件、MCP 与宿主机 API Key，且零会话残留；单次沉淀前先执行一次非交互 `agy login --status` 预检，避免未登录或切换账号时后台弹出浏览器登录页。
 - **事务级 SQLite 基线与反幻觉门禁**：使用 `memories.db` 的 `workspace_baseline` 表替代 `.git` 并在 Phase 2 成功后仅提交前置快照 `S1`（并发 `remember`/`forget` 永不被吞且零额度浪费）；对摘要强校验结构、`## What's in Memory` 路由/`thread_id` 一致性、注入分隔符与高置信真实凭据。
 
 ## 数据目录与排查

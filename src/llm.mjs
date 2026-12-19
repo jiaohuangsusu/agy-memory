@@ -10,6 +10,10 @@ const execFileAsync = promisify(execFile);
 
 export const WORKER_AGENT_NAME = 'memory-worker';
 const WORKER_TEMP_PREFIX = 'agy-memory-worker-';
+const UNIFIED_SESSION_MARKER = 'antigravity-unified-session';
+const UNIFIED_SESSION_MARKER_MAX_BYTES = 4096;
+const AUTH_PREFLIGHT_TIMEOUT_MS = 15_000;
+const AUTH_PREFLIGHT_MAX_BYTES = 64 * 1024;
 const STDERR_TAIL_MAX_CHARS = 4096;
 const STDOUT_MAX_BYTES = 8 * 1024 * 1024;
 const ORPHAN_MAX_AGE_MS = 60 * 60 * 1000;
@@ -70,7 +74,12 @@ const SAFE_PASSTHROUGH_ENV_KEYS = [
 ];
 
 const TRANSIENT_ERROR_RE =
-  /User location is not supported|FAILED_PRECONDITION|loadCodeAssist.*EOF|\bEOF\b|timed out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|socket hang up|authentication failed|UNAVAILABLE|RESOURCE_EXHAUSTED|rate limit|\b(?:429|502|503|504)\b/i;
+  /User location is not supported|FAILED_PRECONDITION|loadCodeAssist.*EOF|\bEOF\b|timed out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|socket hang up|authentication failed|not (?:currently )?signed in|could not verify saved credentials|UNAVAILABLE|RESOURCE_EXHAUSTED|rate limit|\b(?:429|502|503|504)\b/i;
+
+const UNSUPPORTED_AUTH_PREFLIGHT_RE =
+  /unknown (?:sub)?command|flag provided but not defined|no such flag|usage of agy/i;
+const UNAUTHENTICATED_OUTPUT_RE =
+  /not (?:currently )?signed in|could not verify saved credentials|authentication failed/i;
 
 export function isTransientWorkerError(message) {
   return TRANSIENT_ERROR_RE.test(String(message || ''));
@@ -200,12 +209,41 @@ function sweepOrphanWorkerDirs() {
   } catch {}
 }
 
-function prepareSandbox() {
+function resolveHostGeminiDir(explicitDir = '') {
+  const explicit = String(explicitDir || '').trim();
+  if (explicit) return explicit;
+  const envDir = String(process.env.GEMINI_HOME || '').trim();
+  if (envDir && path.isAbsolute(envDir)) return envDir;
+  return path.join(os.homedir(), '.gemini');
+}
+
+function hasHostUnifiedSessionMarker(hostGeminiDir = '') {
+  const markerPath = path.join(resolveHostGeminiDir(hostGeminiDir), UNIFIED_SESSION_MARKER);
+  try {
+    const st = fs.lstatSync(markerPath);
+    return !st.isSymbolicLink() && st.isFile() && st.size <= UNIFIED_SESSION_MARKER_MAX_BYTES;
+  } catch {
+    return false;
+  }
+}
+
+export function prepareSandbox({ hostGeminiDir = '' } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), WORKER_TEMP_PREFIX));
   const emptyCwd = path.join(home, 'empty');
-  const agentsDir = path.join(home, '.gemini', 'config', 'agents');
+  const geminiDir = path.join(home, '.gemini');
+  const agentsDir = path.join(geminiDir, 'config', 'agents');
   fs.mkdirSync(agentsDir, { recursive: true, mode: 0o700 });
   fs.mkdirSync(emptyCwd, { recursive: true, mode: 0o700 });
+  const unifiedSession = hasHostUnifiedSessionMarker(hostGeminiDir);
+  if (unifiedSession) {
+    // Recreate a fresh 0-byte marker without reading host files so agy CLI resolves
+    // unified OS-keyring sessions inside the isolated temp HOME.
+    fs.writeFileSync(path.join(geminiDir, UNIFIED_SESSION_MARKER), '', {
+      encoding: 'utf8',
+      flag: 'wx',
+      mode: 0o600,
+    });
+  }
   fs.writeFileSync(path.join(agentsDir, `${WORKER_AGENT_NAME}.md`), WORKER_AGENT_MD, {
     encoding: 'utf8',
     flag: 'wx',
@@ -214,6 +252,7 @@ function prepareSandbox() {
   return {
     home,
     cwd: emptyCwd,
+    unifiedSession,
     env: buildIsolatedWorkerEnv(home),
     cleanup() {
       try {
@@ -221,6 +260,72 @@ function prepareSandbox() {
       } catch {}
     },
   };
+}
+
+export function checkSandboxAuth({ agyExe, cwd, env, timeoutMs = AUTH_PREFLIGHT_TIMEOUT_MS }) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(agyExe, ['login', '--status'], {
+      cwd,
+      env,
+      windowsHide: true,
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let settled = false;
+    let combined = '';
+    let capturedBytes = 0;
+
+    const appendOutput = (chunk) => {
+      if (capturedBytes >= AUTH_PREFLIGHT_MAX_BYTES) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+      const remaining = AUTH_PREFLIGHT_MAX_BYTES - capturedBytes;
+      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+      capturedBytes += slice.length;
+      combined += slice.toString('utf8');
+    };
+
+    const fail = (reason) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        child.kill('SIGKILL');
+      } catch {}
+      reject(new Error(reason));
+    };
+
+    const timer = setTimeout(() => {
+      fail(`agy CLI authentication failed: login --status timed out after ${timeoutMs}ms`);
+    }, timeoutMs);
+
+    child.stdout.on('data', appendOutput);
+    child.stderr.on('data', appendOutput);
+
+    child.on('error', (err) => {
+      fail(`agy.exe spawn error: ${redactSecrets(err?.message || String(err))}`);
+    });
+
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+
+      if (code === 0) {
+        resolve({ ok: true, status: 'authenticated' });
+        return;
+      }
+
+      const detail = redactSecrets(combined).trim();
+      if (detail && UNSUPPORTED_AUTH_PREFLIGHT_RE.test(detail) && !UNAUTHENTICATED_OUTPUT_RE.test(detail)) {
+        resolve({ ok: true, status: 'unsupported_cli' });
+        return;
+      }
+
+      const summary = detail ? detail.slice(0, 400) : `login --status exited with code ${code}`;
+      reject(new Error(`agy CLI authentication failed: ${summary}`));
+    });
+  });
 }
 
 function runStreamJsonAgy({ agyExe, modelArgs, promptText, timeoutSec, cwd, env, checkOnly = false }) {
@@ -364,9 +469,10 @@ function runStreamJsonAgy({ agyExe, modelArgs, promptText, timeoutSec, cwd, env,
       settled = true;
 
       const cleanStderr = redactSecrets(stderrTail).trim();
+      const cleanResultError = resultEvent?.error ? redactSecrets(resultEvent.error).trim() : '';
       if (checkOnly) {
         if (code !== 0 || !initialized) {
-          reject(new Error(cleanStderr || resultEvent?.error || `agy.exe check handshake failed (code=${code})`));
+          reject(new Error(cleanStderr || cleanResultError || `agy.exe check handshake failed (code=${code})`));
           return;
         }
         resolve({ ok: true, init: initInfo });
@@ -374,11 +480,11 @@ function runStreamJsonAgy({ agyExe, modelArgs, promptText, timeoutSec, cwd, env,
       }
 
       if (!initialized) {
-        reject(new Error(resultEvent?.error || cleanStderr || `agy.exe exited before init (code=${code})`));
+        reject(new Error(cleanResultError || cleanStderr || `agy.exe exited before init (code=${code})`));
         return;
       }
       if (code !== 0 || !resultEvent || (resultEvent.status && resultEvent.status !== 'SUCCESS')) {
-        const detail = redactSecrets(resultEvent?.error || cleanStderr || `agy.exe exited with code ${code}`);
+        const detail = cleanResultError || cleanStderr || `agy.exe exited with code ${code}`;
         reject(new Error(detail));
         return;
       }
@@ -394,13 +500,25 @@ function runStreamJsonAgy({ agyExe, modelArgs, promptText, timeoutSec, cwd, env,
   });
 }
 
-export async function checkAgyIsolation(config = {}) {
+export async function checkAgyIsolation(config = {}, deps = {}) {
   const agyExe = getAgyExePath(config.agyPath);
   if (!fs.existsSync(agyExe)) {
     return { ok: false, agyExe, error: `agy CLI binary not found: ${agyExe}` };
   }
+  const prepare = deps.prepareSandbox || prepareSandbox;
+  const checkAuth = deps.checkSandboxAuth || checkSandboxAuth;
+  const runStream = deps.runStreamJsonAgy || runStreamJsonAgy;
+  const runCli =
+    deps.execCli ||
+    ((cliArgs, opts) =>
+      execFileAsync(agyExe, cliArgs, {
+        ...opts,
+        windowsHide: true,
+        timeout: 15_000,
+        maxBuffer: 64 * 1024,
+      }));
   sweepOrphanWorkerDirs();
-  const sandbox = prepareSandbox();
+  const sandbox = prepare();
   try {
     const checks = {};
     for (const [key, cliArgs] of [
@@ -408,21 +526,23 @@ export async function checkAgyIsolation(config = {}) {
       ['mcp', ['mcp', 'list']],
       ['agents', ['agents']],
     ]) {
-      const { stdout, stderr } = await execFileAsync(agyExe, cliArgs, {
+      const { stdout, stderr } = await runCli(cliArgs, {
         cwd: sandbox.cwd,
         env: sandbox.env,
-        windowsHide: true,
-        timeout: 15_000,
-        maxBuffer: 64 * 1024,
       });
       checks[key] = (stdout + stderr).trim();
     }
+    const auth = await checkAuth({
+      agyExe,
+      cwd: sandbox.cwd,
+      env: sandbox.env,
+    });
     const modelArgs = resolveModelAndEffortArgs(
       config.model || 'gemini-4-hydrogen-medium',
       config.phase1ReasoningEffort || 'low',
       config.phase1Model || ''
     );
-    const handshake = await runStreamJsonAgy({
+    const handshake = await runStream({
       agyExe,
       modelArgs,
       promptText: '',
@@ -440,31 +560,56 @@ export async function checkAgyIsolation(config = {}) {
       ok: isolated,
       agyExe,
       isolated,
+      unifiedSession: Boolean(sandbox.unifiedSession),
+      auth: auth.status,
       checks,
       init: handshake.init,
     };
   } catch (err) {
-    return { ok: false, agyExe, error: err?.message || String(err) };
+    return { ok: false, agyExe, error: redactSecrets(err?.message || String(err)) };
   } finally {
     sandbox.cleanup();
   }
 }
 
-export function createAgyCliProvider(config = {}) {
+export function createAgyCliProvider(config = {}, deps = {}) {
   const agyExe = getAgyExePath(config.agyPath);
   const model = config.model || 'gemini-4-hydrogen-medium';
   const phase1TimeoutSec = Number(config.phase1TimeoutSec || 120);
   const phase2TimeoutSec = Number(config.phase2TimeoutSec || 240);
+  const prepare = deps.prepareSandbox || prepareSandbox;
+  const checkAuth = deps.checkSandboxAuth || checkSandboxAuth;
+  const runStream = deps.runStreamJsonAgy || runStreamJsonAgy;
+
+  let authPreflightPromise = null;
+  function ensureSandboxAuthenticated() {
+    if (!authPreflightPromise) {
+      authPreflightPromise = (async () => {
+        const sandbox = prepare();
+        try {
+          return await checkAuth({
+            agyExe,
+            cwd: sandbox.cwd,
+            env: sandbox.env,
+          });
+        } finally {
+          sandbox.cleanup();
+        }
+      })();
+    }
+    return authPreflightPromise;
+  }
 
   async function runIsolatedJsonCall({ promptText, effort, overrideModel, timeoutSec }) {
     if (!fs.existsSync(agyExe)) {
       throw new Error(`agy CLI binary not found: ${agyExe}`);
     }
     sweepOrphanWorkerDirs();
-    const sandbox = prepareSandbox();
+    await ensureSandboxAuthenticated();
+    const sandbox = prepare();
     try {
       const modelArgs = resolveModelAndEffortArgs(model, effort, overrideModel);
-      const res = await runStreamJsonAgy({
+      const res = await runStream({
         agyExe,
         modelArgs,
         promptText,

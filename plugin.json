@@ -1,7 +1,7 @@
 {
   "name": "agy-memory",
   "displayName": "AGY Memory",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Local Codex v2 long-term memory plugin for Antigravity: single-point SessionStart injection, session control prefixes, 6-tier full rollout extraction via agy.exe, Top-256 usage-ranked SQLite storage, and /memories management.",
   "logo": "assets/logo.svg",
   "license": "Apache-2.0",

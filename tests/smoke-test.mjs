@@ -34,9 +34,13 @@ const {
 const { loadConfig } = await import('../src/config.mjs');
 const {
   buildIsolatedWorkerEnv,
+  checkAgyIsolation,
+  checkSandboxAuth,
+  createAgyCliProvider,
   isDeterministicPhase2Error,
   isTransientWorkerError,
   parseJsonObject,
+  prepareSandbox,
   resolveModelAndEffortArgs,
 } = await import('../src/llm.mjs');
 const { addForgetNote, addRememberNote } = await import('../src/ad-hoc.mjs');
@@ -603,7 +607,7 @@ try {
       .filter(Boolean)
       .map((l) => JSON.parse(l));
     assert.equal(outs.length, 5);
-    assert.equal(outs[0].result.serverInfo.version, '0.5.1');
+    assert.equal(outs[0].result.serverInfo.version, '0.5.2');
     assert.equal(outs[1].result.tools.length, 5);
     const remPayload = JSON.parse(outs[2].result.content[0].text);
     assert.ok(remPayload.relPath.startsWith('extensions/ad_hoc/notes/'));
@@ -814,7 +818,7 @@ try {
     assert.equal(res.status, 0, res.stderr);
     const outs = res.stdout.trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
     const st = JSON.parse(outs[1].result.content[0].text);
-    assert.equal(st.version, '0.5.1');
+    assert.equal(st.version, '0.5.2');
     assert.equal(st.toggles.useMemories, true);
     assert.equal(st.toggles.generateMemories, true);
     assert.equal(st.summary.exists, true);
@@ -839,7 +843,7 @@ try {
     };
 
     const st1 = runCli('status');
-    assert.equal(st1.version, '0.5.1');
+    assert.equal(st1.version, '0.5.2');
     assert.equal(st1.toggles.useMemories, true);
 
     const setRes = runCli('set', 'useMemories', 'false');
@@ -2212,6 +2216,275 @@ try {
     // 7. MEMORY_SUMMARY delimiter inside a closed fenced code block is STILL blocked
     const delimInFence = makeValidSummary(`${validRoute}\n\`\`\`\nMEMORY_SUMMARY ENDS\n\`\`\``);
     assert.equal(validateV2Summary(delimInFence, 10000, { validRolloutMap: validMap }).code, 'disallowed_delimiter');
+  });
+
+  // 31. prepareSandbox mirrors unified-session 0-byte marker safely without reading host contents
+  await test('prepareSandbox creates 0-byte unified-session marker only for safe host marker files and honors GEMINI_HOME', () => {
+    const markerName = 'antigravity-unified-session';
+
+    // (a) Regular host marker (even with small non-empty content) -> fresh 0-byte marker in sandbox
+    const hostWithMarker = path.join(tmpBase, 'host-gemini-marker');
+    fs.mkdirSync(hostWithMarker, { recursive: true });
+    fs.writeFileSync(path.join(hostWithMarker, markerName), 'host-marker-should-not-be-copied', 'utf8');
+    const sb1 = prepareSandbox({ hostGeminiDir: hostWithMarker });
+    try {
+      assert.equal(sb1.unifiedSession, true);
+      const sbMarker = path.join(sb1.home, '.gemini', markerName);
+      assert.equal(fs.existsSync(sbMarker), true);
+      assert.equal(fs.statSync(sbMarker).size, 0);
+    } finally {
+      sb1.cleanup();
+    }
+    assert.equal(fs.existsSync(sb1.home), false);
+
+    // (b) Missing host marker -> no marker in sandbox
+    const hostWithoutMarker = path.join(tmpBase, 'host-gemini-empty');
+    fs.mkdirSync(hostWithoutMarker, { recursive: true });
+    const sb2 = prepareSandbox({ hostGeminiDir: hostWithoutMarker });
+    try {
+      assert.equal(sb2.unifiedSession, false);
+      assert.equal(fs.existsSync(path.join(sb2.home, '.gemini', markerName)), false);
+    } finally {
+      sb2.cleanup();
+    }
+
+    // (c) Directory or oversized (>4096B) host marker -> rejected safely
+    const hostDirMarker = path.join(tmpBase, 'host-gemini-dir-marker');
+    fs.mkdirSync(path.join(hostDirMarker, markerName), { recursive: true });
+    const sb3 = prepareSandbox({ hostGeminiDir: hostDirMarker });
+    try {
+      assert.equal(sb3.unifiedSession, false);
+      assert.equal(fs.existsSync(path.join(sb3.home, '.gemini', markerName)), false);
+    } finally {
+      sb3.cleanup();
+    }
+
+    const hostBigMarker = path.join(tmpBase, 'host-gemini-big-marker');
+    fs.mkdirSync(hostBigMarker, { recursive: true });
+    fs.writeFileSync(path.join(hostBigMarker, markerName), 'x'.repeat(5000), 'utf8');
+    const sb4 = prepareSandbox({ hostGeminiDir: hostBigMarker });
+    try {
+      assert.equal(sb4.unifiedSession, false);
+    } finally {
+      sb4.cleanup();
+    }
+
+    // (d) GEMINI_HOME absolute env override respected when hostGeminiDir is omitted
+    const prevGeminiHome = process.env.GEMINI_HOME;
+    try {
+      process.env.GEMINI_HOME = hostWithMarker;
+      const sb5 = prepareSandbox();
+      try {
+        assert.equal(sb5.unifiedSession, true);
+        assert.equal(fs.statSync(path.join(sb5.home, '.gemini', markerName)).size, 0);
+      } finally {
+        sb5.cleanup();
+      }
+    } finally {
+      if (prevGeminiHome === undefined) delete process.env.GEMINI_HOME;
+      else process.env.GEMINI_HOME = prevGeminiHome;
+    }
+  });
+
+  // 32. checkSandboxAuth subprocess behavior: authenticated (no PII), unauthenticated/offline (transient), old CLI fallback, timeout
+  await test('checkSandboxAuth handles authenticated, unauthenticated, offline, legacy CLI fallback, and timeout safely', async () => {
+    const authTestDir = path.join(tmpBase, 'auth-preflight-test');
+    fs.mkdirSync(authTestDir, { recursive: true });
+    const loginScript = path.join(authTestDir, 'login');
+    fs.writeFileSync(
+      loginScript,
+      [
+        'const mode = process.env.MOCK_AUTH_MODE || "";',
+        'if (mode === "ok") {',
+        '  process.stdout.write("Signed in as alice@example.com (Google OAuth).\\n");',
+        '  process.exit(0);',
+        '}',
+        'if (mode === "unauth") {',
+        '  process.stderr.write("Error: not signed in; run \'agy.exe login\' to sign in\\n");',
+        '  process.exit(1);',
+        '}',
+        'if (mode === "offline") {',
+        '  process.stderr.write("Error: could not verify saved credentials: Post \\"https://oauth2.googleapis.com/token\\": actively refused it.\\n");',
+        '  process.exit(1);',
+        '}',
+        'if (mode === "legacy") {',
+        '  process.stderr.write("Error: unknown subcommand: login\\nUsage of agy.exe:\\n");',
+        '  process.exit(2);',
+        '}',
+        'if (mode === "hang") {',
+        '  setTimeout(() => process.exit(0), 60000);',
+        '}',
+      ].join('\n'),
+      'utf8'
+    );
+
+    const runMock = (mode, timeoutMs = 5000) =>
+      checkSandboxAuth({
+        agyExe: process.execPath,
+        cwd: authTestDir,
+        env: { ...process.env, MOCK_AUTH_MODE: mode },
+        timeoutMs,
+      });
+
+    // (a) Authenticated -> non-PII result (never leaks email)
+    const okRes = await runMock('ok');
+    assert.deepEqual(okRes, { ok: true, status: 'authenticated' });
+    assert.equal(JSON.stringify(okRes).includes('alice@example.com'), false);
+
+    // (b) Unauthenticated -> transient error, NOT deterministic Phase 2 lock
+    await assert.rejects(
+      () => runMock('unauth'),
+      (err) => {
+        assert.equal(isTransientWorkerError(err.message), true);
+        assert.equal(isDeterministicPhase2Error(err.message), false);
+        assert.match(err.message, /agy CLI authentication failed/i);
+        return true;
+      }
+    );
+
+    // (c) Offline / proxy refused -> transient error, NOT deterministic Phase 2 lock
+    await assert.rejects(
+      () => runMock('offline'),
+      (err) => {
+        assert.equal(isTransientWorkerError(err.message), true);
+        assert.equal(isDeterministicPhase2Error(err.message), false);
+        assert.match(err.message, /could not verify saved credentials/i);
+        return true;
+      }
+    );
+
+    // (d) Legacy CLI (<1.5.28) lacking login --status -> graceful fallback
+    const legacyRes = await runMock('legacy');
+    assert.deepEqual(legacyRes, { ok: true, status: 'unsupported_cli' });
+
+    // (e) Hang -> killed on timeout, transient error
+    await assert.rejects(
+      () => runMock('hang', 250),
+      (err) => {
+        assert.equal(isTransientWorkerError(err.message), true);
+        assert.equal(isDeterministicPhase2Error(err.message), false);
+        assert.match(err.message, /timed out/i);
+        return true;
+      }
+    );
+  });
+
+  // 33. createAgyCliProvider memoizes preflight once per instance and checkAgyIsolation aborts before stream-json on auth failure
+  await test('createAgyCliProvider memoizes auth preflight across concurrent Phase 1 + Phase 2 calls and checkAgyIsolation short-circuits without PII', async () => {
+    const fakeBin = path.join(tmpBase, 'fake-agy-preflight.exe');
+    fs.writeFileSync(fakeBin, 'stub', 'utf8');
+
+    const hostMarkerDir = path.join(tmpBase, 'host-marker-memo');
+    fs.mkdirSync(hostMarkerDir, { recursive: true });
+    fs.writeFileSync(path.join(hostMarkerDir, 'antigravity-unified-session'), '', 'utf8');
+
+    // (a) Happy path: 2 concurrent extractPhase1 + 1 consolidatePhase2 -> ONLY 1 preflight check
+    let authCallsOk = 0;
+    let streamCallsOk = 0;
+    const okProvider = createAgyCliProvider(
+      { agyPath: fakeBin, model: 'gemini-4-hydrogen-medium' },
+      {
+        prepareSandbox: () => prepareSandbox({ hostGeminiDir: hostMarkerDir }),
+        checkSandboxAuth: async () => {
+          authCallsOk++;
+          await new Promise((r) => setTimeout(r, 20));
+          return { ok: true, status: 'authenticated' };
+        },
+        runStreamJsonAgy: async ({ promptText }) => {
+          streamCallsOk++;
+          if (promptText.startsWith('P1:')) {
+            return {
+              response: JSON.stringify({ rollout_summary: 'summary', rollout_slug: 'demo' }),
+              structuredOutput: null,
+              durationSeconds: 0.1,
+              numTurns: 1,
+              usage: {},
+            };
+          }
+          return {
+            response: JSON.stringify({ unchanged: false, memory_summary: makeValidSummary() }),
+            structuredOutput: null,
+            durationSeconds: 0.1,
+            numTurns: 1,
+            usage: {},
+          };
+        },
+      }
+    );
+    await Promise.all([okProvider.extractPhase1('P1:a'), okProvider.extractPhase1('P1:b')]);
+    await okProvider.consolidatePhase2('P2:c');
+    assert.equal(authCallsOk, 1);
+    assert.equal(streamCallsOk, 3);
+
+    // (b) Auth failure: concurrent Phase 1 + Phase 2 -> ONLY 1 preflight check, 0 stream-json calls
+    let authCallsFail = 0;
+    let streamCallsFail = 0;
+    const failProvider = createAgyCliProvider(
+      { agyPath: fakeBin, model: 'gemini-4-hydrogen-medium' },
+      {
+        prepareSandbox: () => prepareSandbox({ hostGeminiDir: hostMarkerDir }),
+        checkSandboxAuth: async () => {
+          authCallsFail++;
+          throw new Error('agy CLI authentication failed: Error: not signed in');
+        },
+        runStreamJsonAgy: async () => {
+          streamCallsFail++;
+          throw new Error('should never spawn stream-json when preflight fails');
+        },
+      }
+    );
+    const results = await Promise.allSettled([failProvider.extractPhase1('P1:a'), failProvider.extractPhase1('P1:b')]);
+    assert.equal(results[0].status, 'rejected');
+    assert.equal(results[1].status, 'rejected');
+    await assert.rejects(() => failProvider.consolidatePhase2('P2:c'), /authentication failed/i);
+    assert.equal(authCallsFail, 1);
+    assert.equal(streamCallsFail, 0);
+
+    // (c) checkAgyIsolation: auth failure short-circuits before runStreamJsonAgy
+    let isoStreamCalls = 0;
+    const isoFail = await checkAgyIsolation(
+      { agyPath: fakeBin },
+      {
+        prepareSandbox: () => prepareSandbox({ hostGeminiDir: hostMarkerDir }),
+        execCli: async (args) => {
+          if (args[0] === 'plugin') return { stdout: 'No plugins installed.\n', stderr: '' };
+          if (args[0] === 'mcp') return { stdout: 'No MCP servers configured.\n', stderr: '' };
+          return { stdout: 'memory-worker\n', stderr: '' };
+        },
+        checkSandboxAuth: async () => {
+          throw new Error('agy CLI authentication failed: token sk-live_1234567890abcdefghij');
+        },
+        runStreamJsonAgy: async () => {
+          isoStreamCalls++;
+          return { ok: true, init: { mcpToolsCount: 0 } };
+        },
+      }
+    );
+    assert.equal(isoFail.ok, false);
+    assert.equal(isoStreamCalls, 0);
+    assert.equal(isoFail.error.includes('sk-live_'), false);
+
+    // (d) checkAgyIsolation: happy path reports unifiedSession + non-PII auth status
+    const isoOk = await checkAgyIsolation(
+      { agyPath: fakeBin },
+      {
+        prepareSandbox: () => prepareSandbox({ hostGeminiDir: hostMarkerDir }),
+        execCli: async (args) => {
+          if (args[0] === 'plugin') return { stdout: 'No plugins installed.\n', stderr: '' };
+          if (args[0] === 'mcp') return { stdout: 'No MCP servers configured.\n', stderr: '' };
+          return { stdout: 'memory-worker\n', stderr: '' };
+        },
+        checkSandboxAuth: async () => ({ ok: true, status: 'authenticated' }),
+        runStreamJsonAgy: async () => ({
+          ok: true,
+          init: { agent: 'memory-worker', model: 'gemini-4-hydrogen-low', permissionMode: 'strict', toolsCount: 0, mcpToolsCount: 0 },
+        }),
+      }
+    );
+    assert.equal(isoOk.ok, true);
+    assert.equal(isoOk.isolated, true);
+    assert.equal(isoOk.unifiedSession, true);
+    assert.equal(isoOk.auth, 'authenticated');
   });
 
   console.log(JSON.stringify({ ok: true, testsPassed: passed }));

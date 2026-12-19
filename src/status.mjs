@@ -4,7 +4,7 @@ import { loadConfig } from './config.mjs';
 import { DEFAULT_RETRY_REMAINING, MemoryDb } from './db.mjs';
 import { getAdHocNotesDir, getMemoryRoot, getRolloutSummariesDir } from './paths.mjs';
 
-export const PLUGIN_VERSION = '0.5.1';
+export const PLUGIN_VERSION = '0.5.2';
 
 function listMarkdownFiles(dirPath) {
   if (!fs.existsSync(dirPath)) return [];
