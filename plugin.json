@@ -1,0 +1,25 @@
+{
+  "name": "agy-memory",
+  "displayName": "AGY Memory",
+  "version": "0.5.0",
+  "description": "Local Codex v2 long-term memory plugin for Antigravity: single-point SessionStart injection, session control prefixes, 6-tier full rollout extraction via agy.exe, Top-256 usage-ranked SQLite storage, and /memories management.",
+  "logo": "assets/logo.svg",
+  "license": "Apache-2.0",
+  "keywords": [
+    "memory",
+    "codex",
+    "context",
+    "recall"
+  ],
+  "suggestedPrompts": [
+    "查看当前记忆状态和最近沉淀来源",
+    "检索我之前关于某主题的踩坑记录",
+    "请记住一条新的全局偏好"
+  ],
+  "author": {
+    "name": "jiaohuangsusu",
+    "url": "https://github.com/jiaohuangsusu"
+  },
+  "homepage": "https://github.com/jiaohuangsusu/agy-memory",
+  "repository": "https://github.com/jiaohuangsusu/agy-memory"
+}
