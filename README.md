@@ -1,6 +1,8 @@
 # AGY Memory · 0.5.2
 
-面向 Google Antigravity 的本机 Codex v2 长期记忆插件（纯 Node.js 22.13+ 零外部依赖，Apache-2.0）。完整保留 6 层对话与工具输出解析、临时 `HOME` 零工具沙箱 `agy.exe` 两阶段语义沉淀、SQLite Top-256 引用保活、事务级 `workspace_baseline` 增量对比以及 `SessionStart` 单点稳定注入，同时提供会话级隐私前缀、`/memories` 交互入口与本机 CLI 管理工具。
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
+面向 Google Antigravity 的本机 Codex v2 长期记忆插件（纯 Node.js 22.13+ 零外部依赖，MITNC-1.0 源码可用）。完整保留 6 层对话与工具输出解析、临时 `HOME` 零工具沙箱 `agy.exe` 两阶段语义沉淀、SQLite Top-256 引用保活、事务级 `workspace_baseline` 增量对比以及 `SessionStart` 单点稳定注入，同时提供会话级隐私前缀、`/memories` 交互入口与本机 CLI 管理工具。
 
 ## 安装与试用
 
@@ -162,4 +164,4 @@ node $m reset --confirm
 
 ## 许可与致谢
 
-本项目以 Apache-2.0 协议开源，详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。`templates/` 目录下的 V2 提示词模板改编自 [OpenAI Codex](https://github.com/openai/codex)（Apache-2.0）。本项目为独立社区插件，与 OpenAI 或 Google 无官方关联。
+本项目整体及原创部分采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（[the-shop/mitnc](https://github.com/the-shop/mitnc)）源码可用协议授权，详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。`templates/` 目录下的 V2 提示词模板改编自 [OpenAI Codex](https://github.com/openai/codex)（上游采用 Apache-2.0，协议全文保留于 [LICENSE-APACHE-2.0](LICENSE-APACHE-2.0)）。本项目为独立社区插件，与 OpenAI 或 Google 无官方关联。

@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 const PLUGIN_FILES = [
   'Install.cmd',
   'LICENSE',
+  'LICENSE-APACHE-2.0',
   'NOTICE',
   'README.md',
   'assets/logo.svg',

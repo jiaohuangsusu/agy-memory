@@ -1,8 +1,8 @@
 AGY Memory for Antigravity
-Licensed under the Apache License, Version 2.0.
+Licensed under the MIT + NO CLAUDE License (MITNC-1.0); see LICENSE.
 
 This plugin adapts prompt templates and memory workflow concepts from OpenAI Codex
-(https://github.com/openai/codex, Apache License 2.0):
+(https://github.com/openai/codex, Apache License 2.0; full text in LICENSE-APACHE-2.0):
 - templates/stage_one_system_v2.md
 - templates/stage_one_input_v2.md
 - templates/consolidation_v2.md
